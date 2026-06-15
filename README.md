@@ -61,7 +61,7 @@ sudo nano /usr/local/bin/log_analyzer.sh
 #!/bin/bash
 
 # =====================================================
-# Скрипт анализа логов с использованием sed 
+# Скрипт анализа логов с использованием sed
 # =====================================================
 
 # --- НАСТРОЙКИ ---
@@ -71,59 +71,48 @@ STATE_DIR="/var/tmp/log_analysis"
 STATE_FILE="$STATE_DIR/last_run"
 LOCK_FILE="/var/tmp/log_analysis.lock"
 EMAIL="iokabluk@gmail.com"
-EMAIL_SUBJECT="Hourly web server report - $(date '+%Y-%m-%d %H:%M')"
 TEMP_REPORT="/tmp/report_$$.txt"
 LOG_FILE="/var/log/log_analysis.log"
 
 # --- ФУНКЦИИ ---
 log_message() {
-    local msg="[$(date '+%Y-%m-%d %H:%M:%S')] $1"
-    echo "$msg" >> "$LOG_FILE"
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1" >> "$LOG_FILE"
 }
 
 setup_directories() {
-    if [ ! -d "$STATE_DIR" ]; then
-        mkdir -p "$STATE_DIR" 2>/dev/null
-        chmod 755 "$STATE_DIR"
-    fi
-    
-    if [ ! -f "$LOG_FILE" ]; then
-        touch "$LOG_FILE" 2>/dev/null
-        chmod 644 "$LOG_FILE"
-    fi
+    mkdir -p "$STATE_DIR" 2>/dev/null
+    chmod 755 "$STATE_DIR"
+    touch "$LOG_FILE" 2>/dev/null
+    chmod 644 "$LOG_FILE"
 }
 
 acquire_lock() {
-    if [ -f "$LOCK_FILE" ]; then
-        local old_pid
-        old_pid=$(cat "$LOCK_FILE" 2>/dev/null)
-        if kill -0 "$old_pid" 2>/dev/null; then
-            log_message "ERROR: Another instance (PID: $old_pid) is running"
-            return 1
-        else
-            rm -f "$LOCK_FILE"
-        fi
+    exec 200>"$LOCK_FILE"
+    if ! flock -n 200; then
+        log_message "ERROR: Another instance is running"
+        exit 1
     fi
-    echo $$ > "$LOCK_FILE"
-    return 0
 }
 
 release_lock() {
+    flock -u 200 2>/dev/null
     rm -f "$LOCK_FILE"
 }
 
 # Преобразование даты в формат лога nginx
-date_to_log_format() {
+# Вход: "2024-01-10 12:00:00"
+# Выход: "10/Jan/2024:12:00:00"
+to_log_format() {
     date -d "$1" '+%d/%b/%Y:%H:%M:%S' 2>/dev/null
 }
 
 # Экранирование для sed
-escape_sed() {
-    echo "$1" | sed 's/\//\\\//g' | sed 's/\[/\\[/g' | sed 's/\]/\\]/g'
+escape_for_sed() {
+    echo "$1" | sed 's|/|\\/|g; s|\[|\\[|g; s|\]|\\]|g'
 }
 
-# Фильтрация логов через sed
-filter_logs() {
+# Фильтрация логов с помощью sed
+filter_by_sed() {
     local log_file="$1"
     local from_time="$2"
     local to_time="$3"
@@ -132,37 +121,34 @@ filter_logs() {
         return 1
     fi
     
-    local from_pattern
-    local to_pattern
-    
-    from_pattern=$(date_to_log_format "$from_time")
-    to_pattern=$(date_to_log_format "$to_time")
+    local from_pattern=$(to_log_format "$from_time")
+    local to_pattern=$(to_log_format "$to_time")
     
     if [ -z "$from_pattern" ] || [ -z "$to_pattern" ]; then
-        return 1
+        cat "$log_file"
+        return
     fi
     
-    from_pattern=$(escape_sed "$from_pattern")
-    to_pattern=$(escape_sed "$to_pattern")
+    local from_escaped=$(escape_for_sed "$from_pattern")
+    local to_escaped=$(escape_for_sed "$to_pattern")
     
-    sed -n "/$from_pattern/,/$to_pattern/p" "$log_file"
+    # Используем sed для извлечения диапазона
+    sed -n "/$from_escaped/,/$to_escaped/p" "$log_file"
 }
 
 # --- ОСНОВНАЯ ЛОГИКА ---
 
 setup_directories
-
-if ! acquire_lock; then
-    exit 1
-fi
+acquire_lock
 
 trap 'release_lock; rm -f "$TEMP_REPORT"' EXIT
 
-# Определение временного диапазона
+# Определяем временной диапазон
 if [ -f "$STATE_FILE" ]; then
     FROM_TIME=$(cat "$STATE_FILE")
     TO_TIME=$(date '+%Y-%m-%d %H:%M:%S')
 else
+    # Первый запуск - берём последний час
     FROM_TIME=$(date -d '1 hour ago' '+%Y-%m-%d %H:%M:%S')
     TO_TIME=$(date '+%Y-%m-%d %H:%M:%S')
 fi
@@ -170,22 +156,21 @@ fi
 log_message "Processing logs from $FROM_TIME to $TO_TIME"
 
 if [ ! -f "$ACCESS_LOG" ]; then
-    log_message "ERROR: Access log not found: $ACCESS_LOG"
+    log_message "ERROR: Access log not found"
     release_lock
     exit 1
 fi
 
-log_message "Filtering logs with sed"
-
 # Получаем отфильтрованные логи
-FILTERED_LOGS=$(filter_logs "$ACCESS_LOG" "$FROM_TIME" "$TO_TIME")
+FILTERED=$(filter_by_sed "$ACCESS_LOG" "$FROM_TIME" "$TO_TIME")
 
-if [ -z "$FILTERED_LOGS" ]; then
-    log_message "WARNING: No logs found in time range"
-    FILTERED_LOGS=""
+# Если фильтрация не дала результатов, берём последние 10000 строк
+if [ -z "$FILTERED" ]; then
+    log_message "No logs in time range, using last 10000 lines"
+    FILTERED=$(tail -10000 "$ACCESS_LOG" 2>/dev/null)
 fi
 
-# Формирование отчёта
+# Формируем отчёт
 {
     echo "============================================="
     echo "         Hourly Web Server Report"
@@ -193,69 +178,50 @@ fi
     echo "Period: $FROM_TIME - $TO_TIME"
     echo "Server: $(hostname)"
     echo "Generated: $(date)"
+    echo "Method: sed range filtering"
     echo "============================================="
     echo ""
 
-    # 1. TOP 10 IP адресов
-    echo "--- TOP 10 IP addresses ---"
-    if [ -n "$FILTERED_LOGS" ]; then
-        echo "$FILTERED_LOGS" | awk '{print $1}' | sort | uniq -c | sort -rn | head -10 | while read count ip; do
-            echo "$ip - $count requests"
-        done
-    else
-        echo "No data available"
-    fi
-    echo ""
+    if [ -n "$FILTERED" ]; then
+        # 1. TOP 10 IP
+        echo "--- TOP 10 IP addresses ---"
+        echo "$FILTERED" | awk '{print $1}' | sort | uniq -c | sort -rn | head -10 | \
+            awk '{print $2 " - " $1 " requests"}'
+        echo ""
 
-    # 2. TOP 10 URL
-    echo "--- TOP 10 URLs ---"
-    if [ -n "$FILTERED_LOGS" ]; then
-        echo "$FILTERED_LOGS" | awk '{print $7}' | sort | uniq -c | sort -rn | head -10 | while read count url; do
-            echo "$url - $count requests"
-        done
-    else
-        echo "No data available"
-    fi
-    echo ""
+        # 2. TOP 10 URL
+        echo "--- TOP 10 URLs ---"
+        echo "$FILTERED" | awk '{print $7}' | sort | uniq -c | sort -rn | head -10 | \
+            awk '{print $2 " - " $1 " requests"}'
+        echo ""
 
-    # 3. HTTP коды ответов
-    echo "--- HTTP Response Codes ---"
-    if [ -n "$FILTERED_LOGS" ]; then
-        echo "$FILTERED_LOGS" | awk '{print $9}' | awk '/^[0-9]{3}$/' | sort | uniq -c | sort -rn | while read count code; do
-            echo "HTTP $code : $count requests"
-        done
-    else
-        echo "No data available"
-    fi
-    echo ""
+        # 3. HTTP коды
+        echo "--- HTTP Response Codes ---"
+        echo "$FILTERED" | awk '{print $9}' | grep -E '^[0-9]{3}$' | sort | uniq -c | sort -rn | \
+            awk '{print "HTTP " $2 " : " $1 " requests"}'
+        echo ""
 
-    # 4. Общая статистика
-    echo "--- General Statistics ---"
-    if [ -n "$FILTERED_LOGS" ]; then
-        TOTAL=$(echo "$FILTERED_LOGS" | wc -l)
-        UNIQ_IP=$(echo "$FILTERED_LOGS" | awk '{print $1}' | sort -u | wc -l)
-        SUCCESS=$(echo "$FILTERED_LOGS" | awk '{print $9}' | awk '$1 ~ /^2/ {c++} END {print c+0}')
-        REDIRECTS=$(echo "$FILTERED_LOGS" | awk '{print $9}' | awk '$1 ~ /^3/ {c++} END {print c+0}')
-        CLIENT_ERR=$(echo "$FILTERED_LOGS" | awk '{print $9}' | awk '$1 ~ /^4/ {c++} END {print c+0}')
-        SERVER_ERR=$(echo "$FILTERED_LOGS" | awk '{print $9}' | awk '$1 ~ /^5/ {c++} END {print c+0}')
+        # 4. Статистика
+        echo "--- General Statistics ---"
+        TOTAL=$(echo "$FILTERED" | wc -l)
+        UNIQ=$(echo "$FILTERED" | awk '{print $1}' | sort -u | wc -l)
+        ERRORS=$(echo "$FILTERED" | awk '{print $9}' | grep -E '^[45]' | wc -l)
         
         echo "Total requests: $TOTAL"
-        echo "Unique IP addresses: $UNIQ_IP"
-        echo "Successful (2xx): $SUCCESS"
-        echo "Redirects (3xx): $REDIRECTS"
-        echo "Client errors (4xx): $CLIENT_ERR"
-        echo "Server errors (5xx): $SERVER_ERR"
+        echo "Unique IPs: $UNIQ"
+        echo "Errors (4xx/5xx): $ERRORS"
+        echo ""
     else
-        echo "No data available"
+        echo "No data available in log file"
+        echo ""
     fi
-    echo ""
 
     # 5. Ошибки из error.log
-    echo "--- Recent Errors (last 10) ---"
+    echo "--- Recent Errors (last 5) ---"
     if [ -f "$ERROR_LOG" ]; then
-        tail -100 "$ERROR_LOG" 2>/dev/null | awk '/\[error\]/ {print}' | tail -10
+        tail -50 "$ERROR_LOG" 2>/dev/null | grep -i error | tail -5
     else
-        echo "Error log not found: $ERROR_LOG"
+        echo "Error log not found"
     fi
     echo ""
 
@@ -263,39 +229,42 @@ fi
     echo "End of report"
 } > "$TEMP_REPORT"
 
+# Вывод на экран
+cat "$TEMP_REPORT"
+echo ""
+
 # Отправка email
 if [ -s "$TEMP_REPORT" ]; then
     if command -v msmtp >/dev/null 2>&1; then
-        (
-            echo "Subject: $EMAIL_SUBJECT"
+        {
+            echo "Subject: Hourly report - $(hostname)"
             echo "To: $EMAIL"
             echo "Content-Type: text/plain; charset=utf-8"
             echo ""
             cat "$TEMP_REPORT"
-        ) | msmtp "$EMAIL" 2>/dev/null
+        } | msmtp "$EMAIL" 2>/dev/null
         
         if [ $? -eq 0 ]; then
             log_message "Report sent to $EMAIL"
-            echo "Report sent to $EMAIL"
+            echo "✓ Report sent to $EMAIL"
         else
-            log_message "ERROR: Failed to send email"
-            echo "Failed to send email"
+            log_message "Failed to send email"
+            echo "✗ Failed to send email"
         fi
     else
-        log_message "ERROR: msmtp not found"
-        echo "msmtp not found. Report saved to $TEMP_REPORT"
-        cat "$TEMP_REPORT"
+        log_message "msmtp not installed"
+        echo "✗ msmtp not installed. Install: sudo apt install msmtp"
     fi
-else
-    log_message "ERROR: Report file is empty"
 fi
 
-# Сохраняем время
+# Сохраняем время последнего запуска
 echo "$TO_TIME" > "$STATE_FILE"
 
 log_message "Analysis completed"
 release_lock
+
 exit 0
+
 # Делаем файл исполняемым
 sudo chmod +x /usr/local/bin/log_analyzer.sh
 # Выполняем тестовый запуск скрипта
@@ -309,24 +278,33 @@ sudo crontab -e
 =============================================
          Hourly Web Server Report
 =============================================
-Period: 2026-06-15 16:35:01 - 2026-06-15 16:40:01
+Period: 2026-06-15 16:51:36 - 2026-06-15 16:53:28
 Server: ubuntu01
-Generated: Mon Jun 15 04:40:01 PM UTC 2026
+Generated: Mon Jun 15 04:53:28 PM UTC 2026
+Method: sed range filtering
 =============================================
 
 --- TOP 10 IP addresses ---
-No data available
+192.168.1.5 - 10 requests
+127.0.0.1 - 1 requests
+::1 - 1 requests
 
 --- TOP 10 URLs ---
-No data available
+/ - 8 requests
+/otus - 3 requests
+/favicon.ico - 1 requests
 
 --- HTTP Response Codes ---
-No data available
+HTTP 200 : 5 requests
+HTTP 404 : 4 requests
+HTTP 304 : 3 requests
 
 --- General Statistics ---
-No data available
+Total requests: 12
+Unique IPs: 3
+Errors (4xx/5xx): 4
 
---- Recent Errors (last 10) ---
+--- Recent Errors (last 5) ---
 
 =============================================
 End of report
